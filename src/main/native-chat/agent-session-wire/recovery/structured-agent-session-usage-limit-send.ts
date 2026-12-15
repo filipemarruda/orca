@@ -109,6 +109,9 @@ export async function sendUsageLimitContinue(args: {
           attemptIdentity(current) !== attemptIdentity(cut) ||
           !eligible(id, current) ||
           (await holds.moveBlocked(id, current)) ||
+          (holds.movedForCut(id, current) &&
+            deps.accountSwitch &&
+            !deps.accountSwitch.history.admit(id, current)) ||
           !holds.bindingHolds(id, deps.host, binding) ||
           !holds.ready(id, current, deps.now())
         ) {

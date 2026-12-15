@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util'
+import { sameAccountHome } from './structured-agent-session-usage-limit-relaunch'
 import type { StructuredAgentSessionMutationContext } from '../operations/structured-agent-session-mutation-context'
 import type { HostUsageLimitCut } from './structured-agent-session-usage-limit-chain'
 import {
@@ -10,6 +12,7 @@ import { buildOnwardSwitchCut } from '../../../providers/accounts/automatic-swit
 import type {
   AutomaticAccountSwitchCut,
   AutomaticAccountSwitchResult,
+  AutomaticSwitchAdapter,
   AutomaticSwitchProvider
 } from '../../../providers/accounts/automatic-switch-adapter'
 
@@ -114,4 +117,73 @@ export function takeDeferredSwitchCuts(
   )
   deferred.forEach((key) => deferredKeys.add(key))
   return candidates.filter((_, i) => !deferred.has(candidateKeys[i]))
+}
+
+export function createSwitchCutGuard(
+  { store, usageLimitAutoContinue: auto }: StructuredAgentSessionMutationContext['deps'],
+  verdicts: { active(): boolean; cancelling(id: string, cut: HostUsageLimitCut): boolean }
+) {
+  return (
+    { id, record, cut }: AutomaticAccountSwitchCut,
+    acquireCommit?: { id: string; signal?: AbortSignal }
+  ) => {
+    const live = record ? store.getRecord(id) : null
+    return (
+      record !== undefined &&
+      verdicts.active() &&
+      !verdicts.cancelling(id, cut) &&
+      !acquireCommit?.signal?.aborted &&
+      live !== null &&
+      live.provider === record.provider &&
+      live.location.executionHostId === record.location.executionHostId &&
+      live.location.workspaceId === record.location.workspaceId &&
+      live.location.wslDistro === record.location.wslDistro &&
+      live.lease?.runtimeFence === record.lease?.runtimeFence &&
+      live.launchedAccount?.fence === record.launchedAccount?.fence &&
+      live.launchedAccount?.accountId === record.launchedAccount?.accountId &&
+      (live.launchedAccount?.accountHome === record.launchedAccount?.accountHome ||
+        (live.launchedAccount?.accountHome !== undefined &&
+          record.launchedAccount?.accountHome !== undefined &&
+          sameAccountHome(live.launchedAccount.accountHome, record.launchedAccount.accountHome))) &&
+      sameAccountHome(live.accountHome, record.accountHome) &&
+      live.launchDirectory === record.launchDirectory &&
+      isDeepStrictEqual(live.providerHandleChain, record.providerHandleChain) &&
+      live.options?.model === record.options?.model &&
+      isUsageLimitChatOpen(store, id) &&
+      !cancelsCut(live.usageLimitContinueCancel, cut) &&
+      !auto?.isSupersededRun?.(
+        id,
+        cut.turnEndedAt,
+        acquireCommit?.id === id ? 'refresh' : undefined
+      ) &&
+      !auto?.isWorkspaceAsleep(live.location.workspaceId, live.location.executionHostId)
+    )
+  }
+}
+
+export function switchDecision(
+  adapter: AutomaticSwitchAdapter,
+  candidates: AutomaticAccountSwitchCut[],
+  candidateKeys: string[],
+  now: number,
+  currentAfter: number,
+  usable?: (id: string, cut: HostUsageLimitCut) => boolean
+) {
+  const target = adapter.historyTarget?.()
+  const follows = (c: AutomaticAccountSwitchCut) =>
+    target !== undefined &&
+    adapter.canFollow &&
+    (c.sourceProof?.kind === 'managed'
+      ? c.sourceProof.accountId !== target
+      : c.sourceProof?.kind === 'system' && target !== null) &&
+    c.cut.turnEndedAt <= now &&
+    usable?.(c.id, c.cut)
+  const stamp = `${currentAfter}|${JSON.stringify(target)}|${adapter.stateKey(now)}|${candidates
+    .map((c, i) =>
+      c.onward
+        ? `${candidateKeys[i]}:onward:${c.onward.accountId}`
+        : `${candidateKeys[i]}:${JSON.stringify(c.sourceProof)}:${!!follows(c)}`
+    )
+    .join(',')}`
+  return { target, follows, stamp }
 }
